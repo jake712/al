@@ -1,7 +1,8 @@
-# al
 Alpine 一鍵安裝Hysteria 2 + AnyTls 不用過腦子單手有滑鼠就行
 
-需在服務商打開後台
+** 需在服務商打開後台 TCP/UDP
+
+** 需在KARING 設定 -> TLS -> 跳過證書
 
 ```
 bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/al/main/al.sh)
