@@ -1,5 +1,17 @@
 # al
-Alpine 一鍵安裝Hysteria 2 + AnyTls 零設定版
+Alpine 一鍵安裝Hysteria 2 + AnyTls 不用過腦子單手有滑鼠就行
+
+需在服務商打開後台
+
 ```
 bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/al/main/al.sh)
 ```
+後台設定
+
+hys set hy2 <端口>     # 只改 Hysteria2 (UDP) 端口"
+
+hys set anytls <端口>  # 只改 AnyTLS (TCP) 端口"
+
+hys info               # 查看当前配置与分享链接"
+
+hys restart / status   # 重启 / 状态"
