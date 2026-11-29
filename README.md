@@ -18,3 +18,9 @@ hys set anytls <端口>  # 只改 AnyTLS (TCP) 端口"
 hys info               # 查看当前配置与分享链接"
 
 hys restart / status   # 重启 / 状态"
+
+Ip6 使用版
+
+```
+bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/al/main/ip6.sh)
+```
