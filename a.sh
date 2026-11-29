@@ -69,10 +69,8 @@ echo "=== 🌐 建立 DNS 記錄: $DOMAIN ==="
 /usr/bin/cloudflared tunnel route dns "$TUNNEL_NAME" "$DOMAIN"
 
 echo ""
-echo "=== 📝 寫入設定檔 ==="
-mkdir -p /etc/cloudflared
-
-cat > /etc/cloudflared/config.yml << EOF
+echo "=== 📝 寫入設定檔 (/root/.cloudflared/config.yml) ==="
+cat > /root/.cloudflared/config.yml << EOF
 tunnel: $TUNNEL_ID
 credentials-file: /root/.cloudflared/$TUNNEL_ID.json
 
@@ -82,7 +80,7 @@ ingress:
   - service: http_status:$FALLBACK
 EOF
 
-cat /etc/cloudflared/config.yml
+cat /root/.cloudflared/config.yml
 
 echo ""
 echo "=== ⚙️ 建立 OpenRC 服務 ==="
@@ -91,19 +89,22 @@ cat > /etc/init.d/cloudflared << 'EOF'
 
 name="cloudflared"
 description="Cloudflare Tunnel daemon"
-command="/usr/bin/cloudflared"
-command_args="tunnel --config /etc/cloudflared/config.yml run"
-pidfile="/run/${RC_SVCNAME}.pid"
+command="/usr/local/bin/cloudflared"
+command_args="tunnel run my-app-tunnel --config /root/.cloudflared/config.yml"
 command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/cloudflared.log"
 error_log="/var/log/cloudflared.log"
 
 depend() {
     need net
-    use logger
+    after net
 }
 EOF
 
+# 修正二進位路徑 + 把隧道名稱換成互動輸入的名稱
+sed -i 's|/usr/local/bin/cloudflared|/usr/bin/cloudflared|' /etc/init.d/cloudflared
+sed -i "s|tunnel run my-app-tunnel|tunnel run $TUNNEL_NAME|" /etc/init.d/cloudflared
 chmod +x /etc/init.d/cloudflared
 touch /var/log/cloudflared.log
 
@@ -121,5 +122,6 @@ echo "   隧道名稱 : $TUNNEL_NAME"
 echo "   Tunnel ID: $TUNNEL_ID"
 echo "   綁定域名 : https://$DOMAIN"
 echo "   本地服務 : http://localhost:$LOCAL_PORT"
+echo "   設定檔   : /root/.cloudflared/config.yml"
 echo "======================================"
 echo "   日誌: tail -f /var/log/cloudflared.log"
