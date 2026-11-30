@@ -19,6 +19,8 @@ hys info               # 查看当前配置与分享链接"
 
 hys restart / status   # 重启 / 状态"
 
+hys setip your.domain.com
+
 Ip6 使用版
 
 ```
