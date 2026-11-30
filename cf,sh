@@ -1,0 +1,149 @@
+#!/bin/sh
+# =========================================================
+# CF 優選 IP 採集 + 存活篩選 + VLESS 訂閱生成 (完整版)
+# 依賴: /etc/xray/info.env (部署腳本生成), busybox, curl
+# 訂閱端口: 48899 (40000-50000 範圍內)
+# 輸出: http://sub.jake712.eu.cc:48899/sub  (Karing 直接訂閱)
+#
+# 命令:
+#   cf-sub          採集+篩選+更新訂閱 (cron 定時跑這個)
+#   cf-sub info     顯示訂閱地址和當前節點列表
+#   cf-sub start    手動啟動訂閱 httpd
+#   cf-sub stop     停止訂閱 httpd
+# =========================================================
+
+INFO=/etc/xray/info.env
+IPLIST=/etc/xray/cdn_ips.txt
+MYLIST=/etc/xray/my_ips.txt      # cfst 手動精選 IP (可選, 會合併進訂閱)
+SUBDIR=/var/www/sub
+SUBFILE=$SUBDIR/sub
+HTTPD_PORT=48899
+KEEP=15                           # API 優選 IP 保留數量
+DOMAIN_HINT=sub.jake712.eu.cc     # 訂閱訪問域名 (灰雲 AAAA 直連 VPS)
+
+GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED='\033[0;31m'; PLAIN='\033[0m'
+[ "$(id -u)" = "0" ] || { echo -e "${RED}請用 root 運行${PLAIN}"; exit 1; }
+[ -f "$INFO" ] || { echo -e "${RED}請先運行部署腳本${PLAIN}"; exit 1; }
+. "$INFO"
+
+SUBHOST="${SUB6:-$DOMAIN_HINT}"
+
+# ---------- httpd 管理 ----------
+httpd_running() {
+  netstat -tln 2>/dev/null | grep -q ":${HTTPD_PORT} "
+}
+start_httpd() {
+  if httpd_running; then
+    echo -e "${CYAN}訂閱 httpd 已在運行 (端口 ${HTTPD_PORT})${PLAIN}"
+    return
+  fi
+  busybox httpd -p 0.0.0.0:${HTTPD_PORT} -h "$SUBDIR" >/dev/null 2>&1 &
+  sleep 1
+  if httpd_running; then
+    echo -e "${GREEN}✔ 訂閱 httpd 已啟動, 端口 ${HTTPD_PORT}/TCP${PLAIN}"
+  else
+    echo -e "${RED}⚠ httpd 啟動失敗, 檢查端口是否被佔用/NAT是否轉發${PLAIN}"
+  fi
+}
+stop_httpd() {
+  pkill -f "busybox httpd -p 0.0.0.0:${HTTPD_PORT}" 2>/dev/null \
+    && echo -e "${GREEN}✔ 已停止${PLAIN}" \
+    || echo -e "${YELLOW}未在運行${PLAIN}"
+}
+
+# ---------- 子命令 ----------
+case "$1" in
+  start)  mkdir -p "$SUBDIR"; [ -s "$SUBFILE" ] || { echo "尚無訂閱文件, 先跑一次 cf-sub"; exit 1; }
+          start_httpd; show_info() { :; }; exit 0 ;;
+  stop)   stop_httpd; exit 0 ;;
+  info)
+    echo ""
+    echo -e "${GREEN}=== 訂閱信息 ===${PLAIN}"
+    echo -e " 訂閱地址 : ${CYAN}http://${SUBHOST}:${HTTPD_PORT}/sub${PLAIN}"
+    echo -e " 節點數量 : ${CYAN}$(grep -c . "$IPLIST" 2>/dev/null || echo 0) 個優選IP + 域名版${PLAIN}"
+    echo ""
+    echo -e "${YELLOW}當前優選 IP 列表 (${IPLIST}):${PLAIN}"
+    cat "$IPLIST" 2>/dev/null || echo "(空)"
+    echo ""
+    exit 0 ;;
+esac
+
+# ---------- 主流程: cf-sub (無參數) ----------
+[ "$DOMAIN" = "YOUR_CF_DOMAIN" ] && { echo -e "${RED}請先 xctl setdomain <域名>${PLAIN}"; exit 1; }
+mkdir -p "$SUBDIR"
+
+# ---- [1/4] 採集: ipdb bestcf API (國內三網優選, 30分鐘更新) ----
+echo -e "${YELLOW}[1/4] 採集優選 IP...${PLAIN}"
+TMP=/tmp/cfips.txt
+OK=0
+for u in "https://ipdb.api.030101.xyz/?type=bestcf&down=true" \
+         "https://addressesapi.090227.xyz/ct" ; do
+  if curl -fsSL --max-time 30 -o "$TMP" "$u" && [ -s "$TMP" ]; then OK=1; break; fi
+done
+if [ "$OK" = "1" ]; then
+  echo -e "  ${CYAN}✔ 採集成功: $(grep -c . "$TMP") 條${PLAIN}"
+else
+  echo -e "  ${YELLOW}⚠ 採集失敗, 沿用舊列表${PLAIN}"
+  cp "$IPLIST" "$TMP" 2>/dev/null || { echo -e "${RED}無任何 IP 可用, 中止${PLAIN}"; exit 1; }
+fi
+
+# ---- [2/4] 存活篩選: TCP 443 握手 (剔除死 IP) ----
+echo -e "${YELLOW}[2/4] TCP 443 存活篩選...${PLAIN}"
+ALIVE=""
+while read -r ip; do
+  [ -z "$ip" ] && continue
+  case "$ip" in \#*) continue ;; esac
+  ip=$(echo "$ip" | tr -d ' \r')
+  if timeout 3 sh -c "echo >/dev/tcp/${ip}/443" 2>/dev/null; then
+    ALIVE="${ALIVE}${ip}\n"
+  fi
+done < "$TMP"
+printf "$ALIVE" | head -n "$KEEP" > "$IPLIST"
+N=$(grep -c . "$IPLIST" 2>/dev/null || echo 0)
+echo -e "  ${GREEN}✔ 存活可用: ${N} 個${PLAIN}"
+[ "$N" -ge 1 ] || { echo -e "${RED}無可用 IP, 中止${PLAIN}"; exit 1; }
+
+# ---- [3/4] 生成訂閱 (域名版 + 手動精選 + API 優選) ----
+echo -e "${YELLOW}[3/4] 生成訂閱...${PLAIN}"
+make_link() { # $1=入口  $2=節點名
+  echo "vless://${UUID}@$1:443?encryption=none&security=tls&sni=${DOMAIN}&fp=chrome&type=ws&host=${DOMAIN}&path=${WSPATH}#$2"
+}
+LINKS=""
+# ① 域名版 (跟隨 DNS/CNAME 優選池)
+LINKS="${LINKS}$(make_link "$DOMAIN" "CF-域名版-自動優選")\n"
+# ② 手動精選 IP (cfst 測出, my_ips.txt, 排最前)
+if [ -s "$MYLIST" ]; then
+  while read -r ip; do
+    [ -z "$ip" ] && continue; case "$ip" in \#*) continue ;; esac
+    LINKS="${LINKS}$(make_link "$ip" "CF-精選-${ip}")\n"
+  done < "$MYLIST"
+fi
+# ③ API 優選 IP
+i=1
+while read -r ip; do
+  [ -z "$ip" ] && continue
+  LINKS="${LINKS}$(make_link "$ip" "CF-${i}-${ip}")\n"
+  i=$((i+1))
+done < "$IPLIST"
+
+printf "$LINKS" | base64 > "$SUBFILE"
+chmod 644 "$SUBFILE"
+TOTAL=$(( i + 1 ))
+[ -s "$MYLIST" ] && TOTAL=$(( TOTAL + $(grep -c . "$MYLIST") ))
+echo -e "  ${GREEN}✔ 訂閱已生成: 共 ${TOTAL} 條節點${PLAIN}"
+
+# ---- [4/4] 啟動訂閱 httpd (端口 48899) ----
+echo -e "${YELLOW}[4/4] 啟動訂閱服務...${PLAIN}"
+start_httpd
+
+echo ""
+echo -e "${GREEN}============================================${PLAIN}"
+echo -e "${GREEN}✔ 訂閱更新完成${PLAIN}"
+echo -e ""
+echo -e " Karing 訂閱地址:"
+echo -e "   ${CYAN}http://${SUBHOST}:${HTTPD_PORT}/sub${PLAIN}"
+echo -e ""
+echo -e " 定時更新 (如未添加):"
+echo -e "   ${YELLOW}echo '30 * * * * /usr/local/bin/cf-sub >/dev/null 2>&1' >> /etc/crontabs/root${PLAIN}"
+echo -e "   ${YELLOW}rc-service cron restart${PLAIN}"
+echo -e "${GREEN}============================================${PLAIN}"
