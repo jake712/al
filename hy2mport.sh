@@ -20,11 +20,11 @@
 #     - 格式: 协议名-国家代号-IP最后2位字符
 #     - 国家代号通过 ip-api.com 自动查询, 失败时回退为 NA
 #
-# [F] UDP 端口跳动 (Port Hopping):
+# [F] UDP 端口跳动 (Port Hopping) - 4 个端口:
 #     - 服务端只监听固定 HY_PORT, 用 iptables 将 HOP_START-HOP_END 范围
 #       的 UDP DNAT/REDIRECT 到 HY_PORT
 #     - 客户端分享链接自动带 mport=<HOP_START>-<HOP_END>
-#     - ⚠ NAT VPS 必须让服务商把整个 HOP 范围的 UDP 都转发到本机
+#     - ⚠ NAT VPS 必须让服务商把整个 HOP 范围 (4 个端口) 的 UDP 都转发到本机
 #     - ⚠ LXC 无 NET_ADMIN 权限时 iptables 会失败, 需在宿主机/面板侧转发
 #
 # 注意:
@@ -83,21 +83,16 @@ apk add --no-cache curl openssl ca-certificates unzip openrc
 # ===== [2/7] 端口分配 (无扫描, 仅保证两端口不同) =====
 echo -e "${YELLOW}[2/7] 正在初始化端口与安全密钥...${PLAIN}"
 
-# ---- NAT VPS 配置区 ----
-# 使用自动分配时, 若此默认池与服务商转发范围不符, 请修改为转发范围,
-# 例如服务商转发 30000-50000, 则改为 PORT_POOL_START=30000 / PORT_POOL_END=50000
-PORT_POOL_START=40000
-PORT_POOL_END=60000
-
-# ---- UDP 端口跳动范围 ----
-# ⚠ 唯一需要按服务商实际情况修改的值:
-# - HOP_START-HOP_END 的整个 UDP 范围必须已在 NAT 服务商面板转发到本机
-# - HY_PORT 必须落在 [HOP_START, HOP_END] 范围内 (随机分配时建议直接
-#   把 PORT_POOL_START/END 改成与 HOP 范围一致, 例如 40000/40010)
-# - 客户端链接会带 mport=<HOP_START>-<HOP_END>, 自动周期换端口
+# ---- UDP 端口跳动范围 (4 个端口) ----
+# ⚠ 4 个端口必须全部已在 NAT 服务商面板转发 (UDP), 缺一个跳到它就断连
+# 如服务商转发范围不同, 只需改这两个数字 (HOP_END - HOP_START = 3 即 4 个端口)
 HOP_START=40000
-HOP_END=40010
+HOP_END=40003          # 40000, 40001, 40002, 40003 共 4 个端口
 # ------------------------
+
+# 端口池与跳动范围保持一致, 保证自动分配的 HY_PORT 一定落在跳动范围内
+PORT_POOL_START=40000
+PORT_POOL_END=40003
 
 # 随机端口: /dev/urandom + cksum (均为 busybox 核心工具, 无 srand 秒级种子问题)
 rand_port() {
@@ -163,8 +158,8 @@ else
   echo -e "${CYAN}✔ AnyTLS 已自动分配端口: ${ATLS_PORT} (TCP)${PLAIN}"
 fi
 
-echo -e "${GREEN}✔ 端口确认: hy2=${HY_PORT}/UDP (跳动范围 ${HOP_START}-${HOP_END}), anytls=${ATLS_PORT}/TCP${PLAIN}"
-echo -e "${YELLOW}提醒: 请确认 HOP 范围 ${HOP_START}-${HOP_END}/UDP 已在 NAT VPS 服务商转发规则中放行${PLAIN}"
+echo -e "${GREEN}✔ 端口确认: hy2=${HY_PORT}/UDP (跳动范围 ${HOP_START}-${HOP_END}, 共4端口), anytls=${ATLS_PORT}/TCP${PLAIN}"
+echo -e "${YELLOW}提醒: 请确认 ${HOP_START}-${HOP_END}/UDP (4个端口) 与 ${ATLS_PORT}/TCP 已在 NAT VPS 服务商转发规则中放行${PLAIN}"
 
 HY_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
 HY_OBFS_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
@@ -225,7 +220,7 @@ EOF
 sysctl -p /etc/sysctl.d/99-hysteria.conf 2>/dev/null || \
   echo -e "${YELLOW}提示: 内核参数应用失败 (NAT/LXC 容器内常见), 已写入 /etc/sysctl.d/99-hysteria.conf${PLAIN}"
 
-# ===== [4.5/7] UDP 端口跳动 (防火墙 DNAT/REDIRECT -> HY_PORT) =====
+# ===== [4.5/7] UDP 端口跳动 (防火墙 DNAT/REDIRECT -> HY_PORT, 4 个端口) =====
 echo -e "${YELLOW}[4.5/7] 配置 UDP 端口跳动 ${HOP_START}-${HOP_END} -> ${HY_PORT}...${PLAIN}"
 HOP_RANGE="${HOP_START}-${HOP_END}"
 
@@ -560,6 +555,7 @@ do_set_hy2() {
   . "$INFO_ENV"
   hop_add_rule "$HY_PORT"
   echo -e "${GREEN}✔ Hysteria2 端口已更新为 ${HY_PORT} (UDP)${PLAIN}"
+  echo -e "${YELLOW}提醒: 新端口 ${HY_PORT} 必须已在服务商面板转发 (UDP), 且落在跳动范围 ${HOP_RANGE} 内${PLAIN}"
   print_links
 }
 
@@ -581,6 +577,7 @@ do_set_anytls() {
   rc-service anytls restart >/dev/null 2>&1
   . "$INFO_ENV"
   echo -e "${GREEN}✔ AnyTLS 端口已更新为 ${ATLS_PORT} (TCP)${PLAIN}"
+  echo -e "${YELLOW}提醒: 新端口 ${ATLS_PORT} 必须已在服务商面板转发 (TCP)${PLAIN}"
   print_links
 }
 
@@ -709,7 +706,7 @@ MPORT_PARAM=""
 HOP_SHOW="未启用 (仅固定端口 ${HY_PORT})"
 if [ -n "$HOP_RANGE" ]; then
   MPORT_PARAM="mport=${HOP_RANGE}&"
-  HOP_SHOW="${HOP_RANGE} -> ${HY_PORT}"
+  HOP_SHOW="${HOP_RANGE} -> ${HY_PORT} (共 $((HOP_END-HOP_START+1)) 个端口)"
 fi
 
 echo -e "\n${GREEN}================================================================${PLAIN}"
@@ -739,6 +736,20 @@ if [ "$INSTALL_ATLS" = "1" ]; then
   echo -e "${CYAN}anytls://${ATLS_PASS}@${HOST_F}:${ATLS_PORT}?sni=${OPTIMIZED_SNI}&insecure=1#${ATLS_NAME}${PLAIN}"
 fi
 echo -e "${GREEN}================================================================${PLAIN}"
+
+# ===== 需要在服务商面板开放的端口清单 (重要!) =====
+echo -e "${RED}[⚠⚠⚠ 需要在服务商面板开放的端口清单]${PLAIN}"
+echo -e "  1. Hysteria2 主端口 : ${CYAN}${HY_PORT}/UDP${PLAIN} (服务端实际监听的端口)"
+echo -e "  2. 端口跳动范围     : ${CYAN}${HOP_START}-${HOP_END}/UDP${PLAIN} (共 $((HOP_END-HOP_START+1)) 个端口, 每个都要单独转发)"
+echo -e "     -> 逐个列出: ${HOP_START}, $((HOP_START+1)), $((HOP_START+2)), ${HOP_END}  (全部为 UDP)"
+echo -e "  3. AnyTLS 端口      : ${CYAN}${ATLS_PORT}/TCP${PLAIN}"
+if [ "$INSTALL_ATLS" != "1" ]; then
+  echo -e "     (AnyTLS 未安装成功, 此 TCP 端口暂不需要)"
+fi
+echo -e "  ${YELLOW}合计最少需转发: ${HOP_RANGE}/UDP + ${ATLS_PORT}/TCP${PLAIN}"
+echo -e "  ${YELLOW}注: 跳动范围内任意一个 UDP 端口未转发, 客户端跳到该端口就会断连${PLAIN}"
+echo -e "${GREEN}================================================================${PLAIN}"
+
 echo -e "${YELLOW}[NAT VPS 检查清单]${PLAIN}"
 echo -e "  1. 确认链接中的地址是服务商面板的入站 IP (不符则: hys setip <面板IP>)"
 echo -e "  2. 确认转发规则已放行 ${HOP_RANGE}/UDP (端口跳动) 与 ${ATLS_PORT}/TCP"
