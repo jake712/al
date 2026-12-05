@@ -23,6 +23,14 @@ set -e
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
 
+# ===== 全局公共函数 (修复: 主脚本第7步输出链接时也需要 format_host) =====
+format_host() {
+    case "$1" in
+        *:*) echo "[$1]" ;;
+        *)   echo "$1" ;;
+    esac
+}
+
 CUSTOM_HY_BASE=""
 CUSTOM_ATLS_PORT=""
 CUSTOM_IP=""
@@ -376,6 +384,13 @@ INFO_ENV=/etc/hysteria/info.env
 
 GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED='\033[0;31m'; PLAIN='\033[0m'
 
+format_host() {
+    case "$1" in
+        *:*) echo "[$1]" ;;
+        *)   echo "$1" ;;
+    esac
+}
+
 if [ "$(id -u)" != "0" ]; then
     echo "错误: 请使用 root 权限运行 hys"
     exit 1
@@ -386,13 +401,6 @@ if [ ! -f "$INFO_ENV" ]; then
 fi
 . "$INFO_ENV"
 HY_PORTS="${HY_PORTS:-$HY_BASE}"
-
-format_host() {
-    case "$1" in
-        *:*) echo "[$1]" ;;
-        *)   echo "$1" ;;
-    esac
-}
 
 gen_remark() {
     HOST_GR="$1"
@@ -490,7 +498,7 @@ do_set_hy2() {
         echo "Hysteria2 起始端口已是 ${NEW_BASE}，无需修改"
         return 0
     fi
-    # 冲突检查: N..N+4 不得覆盖当前 anytls (若 anytls 在新范围内)
+    # 冲突检查: N..N+4 不得覆盖当前 anytls
     for OFF in 0 1 2 3 4; do
         if [ "$((NEW_BASE + OFF))" = "$ATLS_PORT" ]; then
             echo -e "${RED}错误: 新端口段 ${NEW_BASE}-$((NEW_BASE+4)) 与 AnyTLS 端口 ${ATLS_PORT} 冲突${PLAIN}"
@@ -499,14 +507,12 @@ do_set_hy2() {
         fi
     done
     OLD_PORTS="$HY_PORTS"
-    # 停旧实例
     for i in 1 2 3 4; do rc-service hysteria2-${i} stop 2>/dev/null; done
     NEW_PORTS="${NEW_BASE} $((NEW_BASE+1)) $((NEW_BASE+2)) $((NEW_BASE+3))"
     sed -i "s|^HY_BASE=.*|HY_BASE=${NEW_BASE}|" "$INFO_ENV"
     sed -i "s|^HY_PORTS=.*|HY_PORTS=\"${NEW_PORTS}\"|" "$INFO_ENV"
     . "$INFO_ENV"
     regen_hy_configs
-    # 清理旧配置文件
     for OP in $OLD_PORTS; do
         case " $HY_PORTS " in *" $OP "*) ;; *) rm -f /etc/hysteria/config-${OP}.yaml ;; esac
     done
@@ -617,7 +623,7 @@ cmd_status() {
 print_help() {
     cat <<'HEOF'
 用法: hys <子命令> [参数]
-  set hy2 <起始端口>    4 个连续端口整体迁移 (N..N+3, 防火墙无需规则, 面板转发需同步)
+  set hy2 <起始端口>    4 个连续端口整体迁移 (N..N+3, 面板转发需同步)
   set anytls <port>     单独改 AnyTLS (TCP) 端口
   setip <IP|域名>       修正分享链接中的服务器地址 (NAT VPS 填面板入站 IP)
   newpass               重新生成 Hysteria2 认证密码 (4 实例同步)
