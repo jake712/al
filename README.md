@@ -1,3 +1,5 @@
+5-12-26 更新 新版本代碼一鍵生成HY2 4倨端口 + ANYTLS , hys setall 可一鍵更改端口
+
 Alpine 一鍵安裝Hysteria 2 + AnyTls 不用過腦子單手有滑鼠就行
 
 ** 需在服務商打開後台 TCP/UDP
@@ -9,6 +11,12 @@ Alpine 一鍵安裝Hysteria 2 + AnyTls 不用過腦子單手有滑鼠就行
 ```
 bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/al/main/al.sh)
 ```
+
+```
+#新版本代碼
+bash <(wget -qO- -o- https://raw.githubusercontent.com/jake712/al/main/hys.sh)
+```
+
 後台設定
 
 hys set hy2 <端口>     # 只改 Hysteria2 (UDP) 端口"
