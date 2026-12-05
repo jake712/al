@@ -21,6 +21,8 @@ hys restart / status   # 重启 / 状态"
 
 hys setip your.domain.com
 
+hys setall 起始端口     * 重設端口
+
 Ip6 使用版
 
 ```
