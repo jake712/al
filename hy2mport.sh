@@ -1,58 +1,45 @@
 #!/bin/sh
 # =========================================================================
-# Hysteria 2 (Gecko) + AnyTLS Alpine 部署脚本 (NAT VPS 专用 + IP 校正版 + UDP 端口跳动)
-# 适用: Alpine Linux 3.20+ (NAT VPS / LXC 容器均可, OpenRC 可用即可)
+# Hysteria 2 (Gecko) x4 实例 + AnyTLS Alpine 部署脚本
+# (NAT VPS 专用 / 无需 iptables / 4 连续端口 + 4 条链接)
 #
-# NAT VPS 适配:
-# [A] 无端口扫描: 不检查占用, 端口分配仅保证 hy2 与 anytls 不同
-# [B] -p / -t 可选, 不指定则自动随机分配 (默认池见下方配置区)
-# [C] IP 处理 (防出站/入站 IP 混淆):
-#     - 优先级: -i 参数 > FORCE_SERVER_IP 环境变量 > 自动检测
-#     - 自动检测的是【出站 IP】, NAT VPS 客户端连接的是【面板入站 IP】,
-#       两者可能不同! 部署时会显式提示, 不一致时用 hys setip 修正
-#     - 支持 IPv6 (链接自动加 []) 与域名 (可配合 DDNS)
-# [D] hys 管理命令:
-#     hys set hy2 <port>      只修改 Hysteria2 (UDP) 端口 (防火墙跳动规则自动跟随)
-#     hys set anytls <port>   只修改 AnyTLS (TCP) 端口
-#     hys setip <IP|域名>     修正分享链接中的服务器地址
-#     hys newpass / newobfs / info / start / stop / restart / status
-# [E] 节点链接名自动生成:
-#     - 格式: 协议名-国家代号-IP最后2位字符
-#     - 国家代号通过 ip-api.com 自动查询, 失败时回退为 NA
+# 端口设计:
+#   - 随机选取起始端口 N (默认池 40000-40096, 保证 N+4 不越界)
+#   - Hysteria2  : N, N+1, N+2, N+3  (4 个连续 UDP 端口, 4 个独立实例)
+#   - AnyTLS     : N+4               (TCP, 与 hy2 完全错开)
+#   - 生成 4 条 hy2 链接 (每端口一条) + 1 条 anytls 链接
+#   - 客户端可把 4 条 hy2 链接做成自动故障转移分组 = 等效端口跳跃
 #
-# [F] UDP 端口跳动 (Port Hopping) - 4 个端口:
-#     - 服务端只监听固定 HY_PORT, 用 iptables 将 HOP_START-HOP_END 范围
-#       的 UDP DNAT/REDIRECT 到 HY_PORT
-#     - 客户端分享链接自动带 mport=<HOP_START>-<HOP_END>
-#     - ⚠ NAT VPS 必须让服务商把整个 HOP 范围 (4 个端口) 的 UDP 都转发到本机
-#     - ⚠ LXC 无 NET_ADMIN 权限时 iptables 会失败, 需在宿主机/面板侧转发
+# NAT VPS 面板只需一一对应转发:
+#   N/UDP, N+1/UDP, N+2/UDP, N+3/UDP, (N+4)/TCP
 #
-# 注意:
-# - Hysteria2 (UDP) 要求服务商转发规则包含 UDP
-# - 若所选端口在容器内部被占用, 服务会启动失败,
-#   用 hys status / 日志排查后 hys set 换端口即可
+# hys 管理命令:
+#   hys set hy2 <起始端口>   4 个连续端口整体迁移 (N..N+3, anytls 顺延为 N+4)
+#   hys set anytls <port>    单独改 anytls 端口
+#   hys setip <IP|域名>      修正分享链接地址
+#   hys newpass / newobfs / info / start / stop / restart / status
 # =========================================================================
 set -e
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
 
-CUSTOM_HY_PORT=""
+CUSTOM_HY_BASE=""
 CUSTOM_ATLS_PORT=""
 CUSTOM_IP=""
 
 while getopts "p:t:i:h" opt; do
     case $opt in
-        p) CUSTOM_HY_PORT=$OPTARG ;;
+        p) CUSTOM_HY_BASE=$OPTARG ;;
         t) CUSTOM_ATLS_PORT=$OPTARG ;;
         i) CUSTOM_IP=$OPTARG ;;
         h)
             echo "用法: $0 [选项]"
-            echo "  -p <端口>    自定义 Hysteria2 (UDP) 端口 (可选, 不指定则自动分配)"
-            echo "  -t <端口>    自定义 AnyTLS (TCP) 端口 (可选, 不指定则自动分配)"
-            echo "  -i <IP|域名> 手动指定服务器地址 (推荐! 填服务商面板的入站 IP)"
-            echo "               也可用环境变量: FORCE_SERVER_IP=<IP> $0"
-            echo "  -h           显示本帮助"
-            echo "注: NAT VPS 请确保端口在服务商转发范围内, 两端口必须不同"
+            echo "  -p <起始端口> 自定义 Hysteria2 起始端口 N (占用 N..N+3, 可选)"
+            echo "  -t <端口>     自定义 AnyTLS (TCP) 端口 (可选, 默认 N+4)"
+            echo "  -i <IP|域名>  手动指定服务器地址 (推荐! 填服务商面板的入站 IP)"
+            echo "                也可用环境变量: FORCE_SERVER_IP=<IP> $0"
+            echo "  -h            显示本帮助"
+            echo "注: NAT VPS 需转发 N..N+3 (UDP) 与 anytls 端口 (TCP)"
             exit 0
             ;;
     esac
@@ -63,15 +50,13 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-echo -e "${GREEN}=== 开始部署 Hysteria 2 (Gecko) + AnyTLS (NAT VPS 版 + 端口跳动) ===${PLAIN}"
+echo -e "${GREEN}=== 开始部署 Hysteria 2 x4 (Gecko) + AnyTLS (NAT VPS / 无 iptables) ===${PLAIN}"
 
 # ===== [1/7] 基础环境与依赖 =====
 echo -e "${YELLOW}[1/7] 检查并配置系统环境...${PLAIN}"
 
-if ! grep -q "dns.podman" /etc/resolv.conf 2>/dev/null; then
-    if [ ! -s /etc/resolv.conf ] || ! grep -q "nameserver" /etc/resolv.conf; then
-        printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
-    fi
+if ! grep -q "nameserver" /etc/resolv.conf 2>/dev/null; then
+    printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
 fi
 
 if ! command -v apk >/dev/null 2>&1; then
@@ -82,43 +67,21 @@ fi
 apk update -q
 apk add --no-cache curl openssl ca-certificates unzip openrc
 
-# ===== [2/7] 端口分配 (无扫描, 仅保证两端口不同) =====
+# ===== [2/7] 端口分配: 4 连续 hy2 端口 + anytls = N+4 =====
 echo -e "${YELLOW}[2/7] 正在初始化端口与安全密钥...${PLAIN}"
 
-# ---- UDP 端口跳动范围 (4 个端口) ----
-# ⚠ 4 个端口必须全部已在 NAT 服务商面板转发 (UDP), 缺一个跳到它就断连
-# 如服务商转发范围不同, 只需改这两个数字 (HOP_END - HOP_START = 3 即 4 个端口)
-HOP_START=40000
-HOP_END=40003     # 40000, 40001, 40002, 40003 共 4 个端口
+# ---- 端口池: 起始端口 N 的可选范围 (保证 N+4 也在池内) ----
+# ⚠ NAT VPS 请改成服务商实际可转发的端口段
+PORT_POOL_START=40000
+PORT_POOL_END=40096
 # ------------------------
 
-# 端口池与跳动范围保持一致, 保证自动分配的 HY_PORT 一定落在跳动范围内
-PORT_POOL_START=40000
-PORT_POOL_END=40003
-
-# 随机端口: /dev/urandom + cksum (均为 busybox 核心工具, 无 srand 秒级种子问题)
-rand_port() {
-    R_RP=$(head -c 4 /dev/urandom 2>/dev/null | cksum | awk '{print $1}')
-    case "$R_RP" in ''|*[!0-9]*) R_RP=0 ;; esac
-    echo $(( (R_RP % (PORT_POOL_END - PORT_POOL_START + 1)) + PORT_POOL_START ))
+rand_num() {
+    R_RN=$(head -c 4 /dev/urandom 2>/dev/null | cksum | awk '{print $1}')
+    case "$R_RN" in ''|*[!0-9]*) R_RN=0 ;; esac
+    echo "$R_RN"
 }
 
-# 生成一个与 $1 (可为空) 不同的随机端口, 不做任何占用扫描
-gen_distinct_port() {
-    EXCLUDE_GDP=$1
-    TRY_GDP=0
-    while [ $TRY_GDP -lt 100 ]; do
-        P_GDP=$(rand_port)
-        if [ -z "$EXCLUDE_GDP" ] || [ "$P_GDP" != "$EXCLUDE_GDP" ]; then
-            echo "$P_GDP"
-            return 0
-        fi
-        TRY_GDP=$((TRY_GDP+1))
-    done
-    return 1
-}
-
-# 端口校验: 仅要求纯数字, 不限制范围
 validate_port() {
     case "$1" in
         ''|*[!0-9]*) echo -e "${RED}错误: 端口必须是纯数字${PLAIN}"; return 1 ;;
@@ -126,40 +89,52 @@ validate_port() {
     return 0
 }
 
-# IPv6 地址在分享链接中需要 [] 括号, 域名/IPv4 原样输出
-format_host() {
-    case "$1" in
-        *:*) echo "[$1]" ;;
-        *)   echo "$1" ;;
-    esac
+# 检查 N..N+4 (5 个端口) 是否都在端口池内
+check_base_range() {
+    if [ "$1" -lt "$PORT_POOL_START" ] || [ "$1" -gt $((PORT_POOL_END - 4)) ]; then
+        echo -e "${RED}错误: 起始端口 $1 越界, 需在 ${PORT_POOL_START}-$((PORT_POOL_END - 4)) 之间 (保证 N..N+4 都在池内)${PLAIN}"
+        return 1
+    fi
+    return 0
 }
 
-# --- Hysteria2 (UDP) 端口 ---
-if [ -n "$CUSTOM_HY_PORT" ]; then
-    validate_port "$CUSTOM_HY_PORT" || exit 1
-    HY_PORT=$CUSTOM_HY_PORT
-    echo -e "${CYAN}✔ Hysteria2 使用指定端口: ${HY_PORT} (UDP)${PLAIN}"
+# --- Hysteria2 起始端口 N ---
+if [ -n "$CUSTOM_HY_BASE" ]; then
+    validate_port "$CUSTOM_HY_BASE" || exit 1
+    check_base_range "$CUSTOM_HY_BASE" || exit 1
+    HY_BASE=$CUSTOM_HY_BASE
+    echo -e "${CYAN}✔ Hysteria2 使用指定起始端口: ${HY_BASE}${PLAIN}"
 else
-    HY_PORT=$(gen_distinct_port "") || { echo -e "${RED}错误: 端口分配失败, 请用 -p 手动指定${PLAIN}"; exit 1; }
-    echo -e "${CYAN}✔ Hysteria2 已自动分配端口: ${HY_PORT} (UDP)${PLAIN}"
+    RN=$(rand_num)
+    SPAN=$((PORT_POOL_END - 4 - PORT_POOL_START + 1))
+    HY_BASE=$(( (RN % SPAN) + PORT_POOL_START ))
+    echo -e "${CYAN}✔ Hysteria2 已自动分配起始端口: ${HY_BASE}${PLAIN}"
 fi
 
-# --- AnyTLS (TCP) 端口 (必须与 HY_PORT 不同) ---
+HY_PORT0=$HY_BASE
+HY_PORT1=$((HY_BASE + 1))
+HY_PORT2=$((HY_BASE + 2))
+HY_PORT3=$((HY_BASE + 3))
+HY_PORTS="${HY_PORT0} ${HY_PORT1} ${HY_PORT2} ${HY_PORT3}"
+
+# --- AnyTLS 端口: 默认 N+4, 可用 -t 覆盖 (不得落入 hy2 的 4 端口) ---
 if [ -n "$CUSTOM_ATLS_PORT" ]; then
     validate_port "$CUSTOM_ATLS_PORT" || exit 1
-    if [ "$CUSTOM_ATLS_PORT" = "$HY_PORT" ]; then
-        echo -e "${RED}错误: AnyTLS 端口不能与 Hysteria2 端口相同${PLAIN}"
-        exit 1
-    fi
+    for HP in $HY_PORTS; do
+        if [ "$CUSTOM_ATLS_PORT" = "$HP" ]; then
+            echo -e "${RED}错误: AnyTLS 端口 ${CUSTOM_ATLS_PORT} 与 Hysteria2 端口冲突${PLAIN}"
+            exit 1
+        fi
+    done
     ATLS_PORT=$CUSTOM_ATLS_PORT
-    echo -e "${CYAN}✔ AnyTLS 使用指定端口: ${ATLS_PORT} (TCP)${PLAIN}"
 else
-    ATLS_PORT=$(gen_distinct_port "$HY_PORT") || { echo -e "${RED}错误: 端口分配失败, 请用 -t 手动指定${PLAIN}"; exit 1; }
-    echo -e "${CYAN}✔ AnyTLS 已自动分配端口: ${ATLS_PORT} (TCP)${PLAIN}"
+    ATLS_PORT=$((HY_BASE + 4))
 fi
 
-echo -e "${GREEN}✔ 端口确认: hy2=${HY_PORT}/UDP (跳动范围 ${HOP_START}-${HOP_END}, 共4端口), anytls=${ATLS_PORT}/TCP${PLAIN}"
-echo -e "${YELLOW}提醒: 请确认 ${HOP_START}-${HOP_END}/UDP (4个端口) 与 ${ATLS_PORT}/TCP 已在 NAT VPS 服务商转发规则中放行${PLAIN}"
+echo -e "${GREEN}✔ 端口确认:${PLAIN}"
+echo -e "  Hysteria2 (UDP x4): ${CYAN}${HY_PORT0} ${HY_PORT1} ${HY_PORT2} ${HY_PORT3}${PLAIN}"
+echo -e "  AnyTLS    (TCP)   : ${CYAN}${ATLS_PORT}${PLAIN}"
+echo -e "${YELLOW}提醒: 请在 NAT 服务商面板转发以上 5 个端口 (hy2 为 UDP, anytls 为 TCP)${PLAIN}"
 
 HY_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
 HY_OBFS_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
@@ -167,9 +142,9 @@ ATLS_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
 
 ARCH=$(uname -m)
 case "$ARCH" in
-    x86_64|amd64)    ARCH_STR="amd64" ;;
-    aarch64|arm64)   ARCH_STR="arm64" ;;
-    *)               ARCH_STR="amd64" ;;
+    x86_64|amd64)  ARCH_STR="amd64" ;;
+    aarch64|arm64) ARCH_STR="arm64" ;;
+    *)             ARCH_STR="amd64" ;;
 esac
 
 mkdir -p /etc/hysteria /usr/local/bin /var/log
@@ -209,10 +184,10 @@ if [ -n "$ATLS_ZIP_URL" ]; then
 fi
 
 if [ "$INSTALL_ATLS" != "1" ]; then
-    echo -e "${YELLOW}提示: AnyTLS 核心未能成功下载，将仅部署 Hysteria 2${PLAIN}"
+    echo -e "${YELLOW}提示: AnyTLS 核心未能成功下载，将仅部署 Hysteria 2 x4${PLAIN}"
 fi
 
-# ===== [4/7] 内核 UDP 缓冲区调优 (LXC 内可能受限, 失败不影响部署) =====
+# ===== [4/7] 内核 UDP 缓冲区调优 =====
 echo -e "${YELLOW}[4/7] 调整内核 UDP 缓冲区参数...${PLAIN}"
 cat > /etc/sysctl.d/99-hysteria.conf <<'EOF'
 net.core.rmem_max=16777216
@@ -220,32 +195,10 @@ net.core.wmem_max=16777216
 net.ipv4.udp_mem=1048576 2097152 4194304
 EOF
 sysctl -p /etc/sysctl.d/99-hysteria.conf 2>/dev/null || \
-    echo -e "${YELLOW}提示: 内核参数应用失败 (NAT/LXC 容器内常见), 已写入 /etc/sysctl.d/99-hysteria.conf${PLAIN}"
+    echo -e "${YELLOW}提示: 内核参数应用失败 (NAT/LXC 容器内常见), 已写入配置文件${PLAIN}"
 
-# ===== [4.5/7] UDP 端口跳动 (防火墙 DNAT/REDIRECT -> HY_PORT, 4 个端口) =====
-echo -e "${YELLOW}[4.5/7] 配置 UDP 端口跳动 ${HOP_START}-${HOP_END} -> ${HY_PORT}...${PLAIN}"
-HOP_RANGE="${HOP_START}-${HOP_END}"
-
-# 幂等: 先清掉旧的同范围规则 (重复运行脚本不会叠加)
-iptables_del_hop_rules() {
-    iptables -t nat -D PREROUTING -p udp --dport ${HOP_RANGE} -j REDIRECT --to-ports "$2" 2>/dev/null || true
-}
-iptables_del_hop_rules "" "$HY_PORT"
-
-apk add --no-cache iptables >/dev/null 2>&1
-if iptables -t nat -A PREROUTING -p udp --dport ${HOP_RANGE} -j REDIRECT --to-ports ${HY_PORT} 2>/dev/null; then
-    echo -e "${CYAN}✔ 端口跳动规则已添加: UDP ${HOP_RANGE} -> ${HY_PORT}${PLAIN}"
-    # 开机自动恢复 (Alpine + OpenRC)
-    rc-update add iptables default 2>/dev/null || true
-    /etc/init.d/iptables save >/dev/null 2>&1 || true
-else
-    echo -e "${YELLOW}⚠ 端口跳动 iptables 规则添加失败 (LXC 无 NET_ADMIN 权限时常见)${PLAIN}"
-    echo -e "${YELLOW}  此时可: 1) 在宿主机/服务商面板侧做 UDP 范围 DNAT${PLAIN}"
-    echo -e "${YELLOW}          2) 或仅使用固定端口 ${HY_PORT} (链接中 mport 参数可手动删除)${PLAIN}"
-fi
-
-# ===== [5/7] 优选 SNI 并生成证书与配置 =====
-echo -e "${YELLOW}[5/7] 智能优选 SNI 并生成证书与配置...${PLAIN}"
+# ===== [5/7] 优选 SNI + 证书 + 生成 4 份 hy2 配置 =====
+echo -e "${YELLOW}[5/7] 智能优选 SNI 并生成证书与配置 (x4 实例)...${PLAIN}"
 
 SNI_CANDIDATES="www.amd.com www.apple.com pypi.org www.samsung.com www.sony.com www.oracle.com www.deb.debian.org"
 OPTIMIZED_SNI="www.bing.com"
@@ -268,8 +221,11 @@ chmod 600 /etc/hysteria/key.key
 PIN_SHA256=$(openssl x509 -in /etc/hysteria/cert.crt -noout -fingerprint -sha256 \
     | awk -F= '{gsub(":","",$2); print tolower($2)}')
 
-cat > /etc/hysteria/config.yaml <<EOF
-listen: :${HY_PORT}
+# 4 个实例共用同一证书/密码/SNI, 仅 listen 端口不同
+gen_hy_config() {
+    PORT_GC=$1
+    cat > /etc/hysteria/config-${PORT_GC}.yaml <<EOF
+listen: :${PORT_GC}
 auth:
   type: password
   password: ${HY_PASS}
@@ -286,11 +242,15 @@ tls:
   cert: /etc/hysteria/cert.crt
   key: /etc/hysteria/key.key
 EOF
+}
+gen_hy_config "$HY_PORT0"
+gen_hy_config "$HY_PORT1"
+gen_hy_config "$HY_PORT2"
+gen_hy_config "$HY_PORT3"
 
-# ===== [6/7] 写入 info.env + OpenRC 服务单元 + hys 管理命令 =====
+# ===== [6/7] info.env + OpenRC 服务单元 (x4) + hys 管理命令 =====
 echo -e "${YELLOW}[6/7] 写入配置数据库与服务单元...${PLAIN}"
 
-# --- SERVER_IP: 优先级 -i 参数 > FORCE_SERVER_IP 环境变量 > 自动检测 ---
 SERVER_IP="$CUSTOM_IP"
 IP_SOURCE="manual"
 if [ -z "$SERVER_IP" ] && [ -n "$FORCE_SERVER_IP" ]; then
@@ -300,16 +260,11 @@ fi
 if [ -z "$SERVER_IP" ]; then
     IP_SOURCE="auto"
     DETECTED_IP=$(curl -4s --max-time 4 api.ipify.org 2>/dev/null || true)
-    if [ -z "$DETECTED_IP" ]; then
-        DETECTED_IP=$(curl -4s --max-time 4 ifconfig.me 2>/dev/null || true)
-    fi
-    if [ -z "$DETECTED_IP" ]; then
-        DETECTED_IP=$(curl -6s --max-time 4 api64.ipify.org 2>/dev/null || true)
-    fi
+    [ -z "$DETECTED_IP" ] && DETECTED_IP=$(curl -4s --max-time 4 ifconfig.me 2>/dev/null || true)
+    [ -z "$DETECTED_IP" ] && DETECTED_IP=$(curl -6s --max-time 4 api64.ipify.org 2>/dev/null || true)
     SERVER_IP="${DETECTED_IP:-YOUR_SERVER_IP}"
 fi
 
-# --- 节点基础备注名: 国家代号-IP最后2位字符 (例如 US-45 / JP-E5) ---
 gen_remark() {
     HOST_GR="$1"
     case "$HOST_GR" in
@@ -335,27 +290,25 @@ gen_remark() {
 }
 
 REMARK=$(gen_remark "$SERVER_IP")
-echo -e "${CYAN}✔ 节点链接名: hy2-${REMARK} / atls-${REMARK} (协议-国家-IP最后2位)${PLAIN}"
+echo -e "${CYAN}✔ 节点链接名: hy2-<1-4>-${REMARK} / atls-${REMARK}${PLAIN}"
 
-# --- IP 确认提示 (NAT VPS 必读) ---
 echo ""
 echo -e "${YELLOW}═══════════ IP 确认提示 (NAT VPS 必读) ═══════════${PLAIN}"
 echo -e " 当前使用的地址 : ${CYAN}${SERVER_IP}${PLAIN}"
 case "$IP_SOURCE" in
-    manual) echo -e " 来源           : 手动指定 (-i 参数, 已跳过自动检测)" ;;
-    env)    echo -e " 来源           : 环境变量 FORCE_SERVER_IP (已跳过自动检测)" ;;
+    manual) echo -e " 来源           : 手动指定 (-i 参数)" ;;
+    env)    echo -e " 来源           : 环境变量 FORCE_SERVER_IP" ;;
     *)
-        echo -e " 来源           : ${RED}自动检测${PLAIN} — 这是${RED}出站 IP${PLAIN} (服务器访问外网用的 IP)"
-        echo -e " ${YELLOW}⚠ NAT VPS 客户端连接的是【服务商面板上的入站 IP】, 两者可能不同!${PLAIN}"
-        echo -e "   若面板 IP 与上面不同, 部署后一条命令修正:"
-        echo -e "   ${CYAN}hys setip <面板入站IP>${PLAIN}"
+        echo -e " 来源           : ${RED}自动检测 (出站 IP)${PLAIN}"
+        echo -e " ${YELLOW}⚠ NAT VPS 客户端连接的是【面板入站 IP】, 不符时用 hys setip 修正${PLAIN}"
         ;;
 esac
 echo -e "${YELLOW}══════════════════════════════════════════════════${PLAIN}"
 echo ""
 
 cat > /etc/hysteria/info.env <<EOF
-HY_PORT=${HY_PORT}
+HY_BASE=${HY_BASE}
+HY_PORTS="${HY_PORTS}"
 ATLS_PORT=${ATLS_PORT}
 HY_PASS=${HY_PASS}
 HY_OBFS_PASS=${HY_OBFS_PASS}
@@ -364,29 +317,31 @@ HY_SNI=${OPTIMIZED_SNI}
 HY_PIN=${PIN_SHA256}
 SERVER_IP=${SERVER_IP}
 REMARK=${REMARK}
-HOP_RANGE=${HOP_RANGE}
 EOF
 chmod 600 /etc/hysteria/info.env
 
-# Hysteria2 OpenRC 服务单元
-cat > /etc/init.d/hysteria2 <<'EOF'
+# Hysteria2 x4 服务单元 (hysteria2-1 .. hysteria2-4)
+IDX=1
+for HP in $HY_PORTS; do
+    cat > /etc/init.d/hysteria2-${IDX} <<EOF
 #!/sbin/openrc-run
-name="hysteria2"
-description="Hysteria2 QUIC proxy server"
+name="hysteria2-${IDX}"
+description="Hysteria2 QUIC proxy server (instance ${IDX}, port ${HP})"
 command="/usr/local/bin/hysteria"
-command_args="server -c /etc/hysteria/config.yaml"
+command_args="server -c /etc/hysteria/config-${HP}.yaml"
 command_background="yes"
-pidfile="/run/hysteria2.pid"
-output_log="/var/log/hysteria.log"
-error_log="/var/log/hysteria.log"
+pidfile="/run/hysteria2-${IDX}.pid"
+output_log="/var/log/hysteria-${HP}.log"
+error_log="/var/log/hysteria-${HP}.log"
 depend() {
     need net
     use dns
 }
 EOF
-chmod +x /etc/init.d/hysteria2
+    chmod +x /etc/init.d/hysteria2-${IDX}
+    IDX=$((IDX + 1))
+done
 
-# AnyTLS OpenRC 服务单元
 if [ "$INSTALL_ATLS" = "1" ]; then
     cat > /etc/init.d/anytls <<EOF
 #!/sbin/openrc-run
@@ -407,18 +362,17 @@ EOF
     chmod +x /etc/init.d/anytls
 fi
 
-# 安装 hys 管理命令 (含端口跳动规则自动跟随)
+# 安装 hys 管理命令
 cat > /usr/local/bin/hys <<'HYSEOF'
 #!/bin/sh
 # =========================================================================
-# hys - Hysteria2 + AnyTLS 一站式管理命令 (NAT VPS 版 + 端口跳动)
-#   hys set hy2 <port>      只修改 Hysteria2 (UDP) 端口 (跳动规则自动跟随)
-#   hys set anytls <port>   只修改 AnyTLS (TCP) 端口
-#   hys setip <IP|域名>     修正分享链接中的服务器地址
+# hys - Hysteria2 x4 + AnyTLS 一站式管理命令 (NAT VPS / 无 iptables)
+#   hys set hy2 <起始端口>   4 个连续端口整体迁移 (N..N+3, anytls 顺延 N+4)
+#   hys set anytls <port>    单独改 AnyTLS (TCP) 端口
+#   hys setip <IP|域名>      修正分享链接中的服务器地址
 #   hys newpass / newobfs / info / start / stop / restart / status
 # =========================================================================
 INFO_ENV=/etc/hysteria/info.env
-HY_CONFIG=/etc/hysteria/config.yaml
 
 GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED='\033[0;31m'; PLAIN='\033[0m'
 
@@ -431,7 +385,7 @@ if [ ! -f "$INFO_ENV" ]; then
     exit 1
 fi
 . "$INFO_ENV"
-HOP_RANGE="${HOP_RANGE:-}"   # 兼容旧版 info.env (无 HOP_RANGE 时禁用跳动显示)
+HY_PORTS="${HY_PORTS:-$HY_BASE}"
 
 format_host() {
     case "$1" in
@@ -464,42 +418,6 @@ gen_remark() {
     echo "${CC_GR}-${TAIL_GR}"
 }
 
-# --- 端口跳动 iptables 规则管理 ---
-hop_del_rule() {
-    [ -n "$HOP_RANGE" ] || return 0
-    iptables -t nat -D PREROUTING -p udp --dport ${HOP_RANGE} -j REDIRECT --to-ports "$1" 2>/dev/null || true
-}
-hop_add_rule() {
-    [ -n "$HOP_RANGE" ] || return 0
-    command -v iptables >/dev/null 2>&1 || apk add --no-cache iptables >/dev/null 2>&1
-    if iptables -t nat -A PREROUTING -p udp --dport ${HOP_RANGE} -j REDIRECT --to-ports "$1" 2>/dev/null; then
-        /etc/init.d/iptables save >/dev/null 2>&1 || true
-        echo -e "${CYAN}✔ 端口跳动规则已更新: UDP ${HOP_RANGE} -> $1${PLAIN}"
-    else
-        echo -e "${YELLOW}⚠ 端口跳动 iptables 规则更新失败 (请检查 NET_ADMIN 权限)${PLAIN}"
-    fi
-}
-
-print_help() {
-    cat <<'HEOF'
-用法: hys <子命令> [参数]
-  set hy2 <port>      只修改 Hysteria2 (UDP) 端口 (端口跳动防火墙规则自动跟随)
-  set anytls <port>   只修改 AnyTLS (TCP) 端口
-  setip <IP|域名>     修正分享链接中的服务器地址 (NAT VPS 填服务商面板上的入站 IP)
-  newpass             重新生成 Hysteria2 认证密码
-  newobfs             重新生成 Hysteria2 混淆密码
-  info                显示当前配置与分享链接
-  start               启动 hysteria2 与 anytls 服务
-  stop                停止服务
-  restart             重启服务
-  status              查看服务运行状态
-  help                显示本帮助
-
-注: 端口仅要求纯数字, 两协议端口不得相同; NAT VPS 请使用服务商转发范围内的端口
-    (hy2 需 UDP 转发, 端口跳动需转发整个 HOP 范围); 分享链接中的 IP 应为面板入站 IP
-HEOF
-}
-
 validate_port() {
     case "$1" in
         ''|*[!0-9]*) echo -e "${RED}错误: 端口必须是纯数字${PLAIN}"; return 1 ;;
@@ -509,56 +427,92 @@ validate_port() {
 
 print_links() {
     HOST_F=$(format_host "$SERVER_IP")
-    HY_NAME="hy2-${REMARK}"
-    ATLS_NAME="atls-${REMARK}"
-    MPORT_PARAM=""
-    HOP_SHOW="未启用"
-    if [ -n "$HOP_RANGE" ]; then
-        MPORT_PARAM="mport=${HOP_RANGE}&"
-        HOP_SHOW="${HOP_RANGE} (UDP, DNAT -> ${HY_PORT})"
-    fi
     echo ""
     echo -e "${GREEN}=== 当前配置 ===${PLAIN}"
     echo -e "  服务器地址   : ${CYAN}${SERVER_IP}${PLAIN}"
-    echo -e "  Hy2 端口     : ${CYAN}${HY_PORT}${PLAIN} (UDP)"
-    echo -e "  端口跳动范围 : ${CYAN}${HOP_SHOW}${PLAIN}"
+    IDX_PL=1
+    for HP in $HY_PORTS; do
+        echo -e "  Hy2 端口 ${IDX_PL}   : ${CYAN}${HP}${PLAIN} (UDP)"
+        IDX_PL=$((IDX_PL + 1))
+    done
     echo -e "  AnyTLS 端口  : ${CYAN}${ATLS_PORT}${PLAIN} (TCP)"
     echo -e "  伪装 SNI     : ${CYAN}${HY_SNI}${PLAIN}"
     echo -e "  Hy2 认证     : ${CYAN}${HY_PASS}${PLAIN}"
     echo -e "  Hy2 obfs     : ${CYAN}gecko / ${HY_OBFS_PASS}${PLAIN}"
     echo -e "  Hy2 pin      : ${CYAN}${HY_PIN}${PLAIN}"
     echo -e "  AnyTLS 密码  : ${CYAN}${ATLS_PASS}${PLAIN}"
-    echo -e "  节点链接名   : ${CYAN}${HY_NAME} / ${ATLS_NAME}${PLAIN}"
     echo ""
-    echo -e "${YELLOW}[Hysteria2 链接]${PLAIN}"
-    echo -e "${CYAN}hy2://${HY_PASS}@${HOST_F}:${HY_PORT}?${MPORT_PARAM}pinSHA256=${HY_PIN}&sni=${HY_SNI}&obfs=gecko&obfs-password=${HY_OBFS_PASS}#${HY_NAME}${PLAIN}"
+    echo -e "${YELLOW}[Hysteria2 链接 x4]${PLAIN}"
+    IDX_PL=1
+    for HP in $HY_PORTS; do
+        HNAME="hy2${IDX_PL}-${REMARK}"
+        echo -e "${CYAN}hy2://${HY_PASS}@${HOST_F}:${HP}?pinSHA256=${HY_PIN}&sni=${HY_SNI}&obfs=gecko&obfs-password=${HY_OBFS_PASS}#${HNAME}${PLAIN}"
+        IDX_PL=$((IDX_PL + 1))
+    done
+    if [ -f /etc/init.d/anytls ]; then
+        echo ""
+        echo -e "${YELLOW}[AnyTLS 链接]${PLAIN}"
+        echo -e "${CYAN}anytls://${ATLS_PASS}@${HOST_F}:${ATLS_PORT}?sni=${HY_SNI}&insecure=1#atls-${REMARK}${PLAIN}"
+    fi
     echo ""
-    echo -e "${YELLOW}[AnyTLS 链接]${PLAIN}"
-    echo -e "${CYAN}anytls://${ATLS_PASS}@${HOST_F}:${ATLS_PORT}?sni=${HY_SNI}&insecure=1#${ATLS_NAME}${PLAIN}"
-    echo ""
-    echo -e "${YELLOW}提示: 若地址与面板入站 IP 不符, 执行 hys setip <面板IP> 修正${PLAIN}"
+    echo -e "${YELLOW}提示: 4 条 hy2 链接可导入客户端做成故障转移分组 (等效端口跳跃)${PLAIN}"
+    echo -e "${YELLOW}      若地址与面板入站 IP 不符, 执行 hys setip <面板IP> 修正${PLAIN}"
     echo ""
 }
 
+# 重建 4 份 hy2 配置文件
+regen_hy_configs() {
+    for HP in $HY_PORTS; do
+        cat > /etc/hysteria/config-${HP}.yaml <<EOF
+listen: :${HP}
+auth:
+  type: password
+  password: ${HY_PASS}
+obfs:
+  type: gecko
+  gecko:
+    password: ${HY_OBFS_PASS}
+masquerade:
+  type: proxy
+  proxy:
+    url: https://${HY_SNI}
+    rewriteHost: true
+tls:
+  cert: /etc/hysteria/cert.crt
+  key: /etc/hysteria/key.key
+EOF
+    done
+}
+
 do_set_hy2() {
-    NEW_PORT=$1
-    if [ "$NEW_PORT" = "$HY_PORT" ]; then
-        echo "Hysteria2 端口已是 ${NEW_PORT}，无需修改"
+    NEW_BASE=$1
+    if [ "$NEW_BASE" = "$HY_BASE" ]; then
+        echo "Hysteria2 起始端口已是 ${NEW_BASE}，无需修改"
         return 0
     fi
-    if [ "$NEW_PORT" = "$ATLS_PORT" ]; then
-        echo -e "${RED}错误: 端口 ${NEW_PORT} 是 AnyTLS 当前端口, 两协议端口不得相同${PLAIN}"
-        return 1
-    fi
-    # 更新跳动防火墙规则: 删旧 -> 改配置 -> 加新
-    hop_del_rule "$HY_PORT"
-    sed -i "s|^listen:.*|listen: :${NEW_PORT}|" "$HY_CONFIG"
-    sed -i "s|^HY_PORT=.*|HY_PORT=${NEW_PORT}|" "$INFO_ENV"
-    rc-service hysteria2 restart >/dev/null 2>&1
+    # 冲突检查: N..N+4 不得覆盖当前 anytls (若 anytls 在新范围内)
+    for OFF in 0 1 2 3 4; do
+        if [ "$((NEW_BASE + OFF))" = "$ATLS_PORT" ]; then
+            echo -e "${RED}错误: 新端口段 ${NEW_BASE}-$((NEW_BASE+4)) 与 AnyTLS 端口 ${ATLS_PORT} 冲突${PLAIN}"
+            echo "提示: 先用 hys set anytls <port> 挪走 anytls, 或换一个起始端口"
+            return 1
+        fi
+    done
+    OLD_PORTS="$HY_PORTS"
+    # 停旧实例
+    for i in 1 2 3 4; do rc-service hysteria2-${i} stop 2>/dev/null; done
+    NEW_PORTS="${NEW_BASE} $((NEW_BASE+1)) $((NEW_BASE+2)) $((NEW_BASE+3))"
+    sed -i "s|^HY_BASE=.*|HY_BASE=${NEW_BASE}|" "$INFO_ENV"
+    sed -i "s|^HY_PORTS=.*|HY_PORTS=\"${NEW_PORTS}\"|" "$INFO_ENV"
     . "$INFO_ENV"
-    hop_add_rule "$HY_PORT"
-    echo -e "${GREEN}✔ Hysteria2 端口已更新为 ${HY_PORT} (UDP)${PLAIN}"
-    echo -e "${YELLOW}提醒: 新端口 ${HY_PORT} 必须已在服务商面板转发 (UDP), 且落在跳动范围 ${HOP_RANGE} 内${PLAIN}"
+    regen_hy_configs
+    # 清理旧配置文件
+    for OP in $OLD_PORTS; do
+        case " $HY_PORTS " in *" $OP "*) ;; *) rm -f /etc/hysteria/config-${OP}.yaml ;; esac
+    done
+    for i in 1 2 3 4; do rc-service hysteria2-${i} restart >/dev/null 2>&1; done
+    echo -e "${GREEN}✔ Hysteria2 端口已整体迁移为: ${HY_PORTS}${PLAIN}"
+    echo -e "${YELLOW}提醒: 请在服务商面板同步转发新端口 ${HY_PORTS} (UDP)${PLAIN}"
     print_links
 }
 
@@ -572,15 +526,17 @@ do_set_anytls() {
         echo "AnyTLS 端口已是 ${NEW_PORT}，无需修改"
         return 0
     fi
-    if [ "$NEW_PORT" = "$HY_PORT" ]; then
-        echo -e "${RED}错误: 端口 ${NEW_PORT} 是 Hysteria2 当前端口, 两协议端口不得相同${PLAIN}"
-        return 1
-    fi
+    for HP in $HY_PORTS; do
+        if [ "$NEW_PORT" = "$HP" ]; then
+            echo -e "${RED}错误: 端口 ${NEW_PORT} 与 Hysteria2 冲突${PLAIN}"
+            return 1
+        fi
+    done
     sed -i "s|^ATLS_PORT=.*|ATLS_PORT=${NEW_PORT}|" "$INFO_ENV"
     rc-service anytls restart >/dev/null 2>&1
     . "$INFO_ENV"
     echo -e "${GREEN}✔ AnyTLS 端口已更新为 ${ATLS_PORT} (TCP)${PLAIN}"
-    echo -e "${YELLOW}提醒: 新端口 ${ATLS_PORT} 必须已在服务商面板转发 (TCP)${PLAIN}"
+    echo -e "${YELLOW}提醒: 请在服务商面板同步转发 ${ATLS_PORT}/TCP${PLAIN}"
     print_links
 }
 
@@ -593,11 +549,7 @@ cmd_set() {
     case "$1" in
         hy2)    validate_port "$2" && do_set_hy2 "$2" ;;
         anytls) validate_port "$2" && do_set_anytls "$2" ;;
-        *)
-            echo -e "${RED}错误: 未知目标 '$1'，可用值: hy2 / anytls${PLAIN}"
-            echo "用法: hys set <hy2|anytls> <port>"
-            return 1
-            ;;
+        *) echo -e "${RED}错误: 未知目标 '$1'，可用值: hy2 / anytls${PLAIN}"; return 1 ;;
     esac
 }
 
@@ -621,45 +573,61 @@ cmd_setip() {
     sed -i "s|^SERVER_IP=.*|SERVER_IP=${NEW_IP}|" "$INFO_ENV"
     sed -i "s|^REMARK=.*|REMARK=${NEW_REMARK}|" "$INFO_ENV"
     . "$INFO_ENV"
-    echo -e "${GREEN}✔ 服务器地址已更新为 ${NEW_IP} (链接名: hy2-${REMARK} / atls-${REMARK})${PLAIN}"
+    echo -e "${GREEN}✔ 服务器地址已更新为 ${NEW_IP}${PLAIN}"
     print_links
 }
 
 cmd_newpass() {
     NEW_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
     sed -i "s|^HY_PASS=.*|HY_PASS=${NEW_PASS}|" "$INFO_ENV"
-    sed -i "s|^  password: .*|  password: ${NEW_PASS}|" "$HY_CONFIG"
-    rc-service hysteria2 restart >/dev/null 2>&1
     . "$INFO_ENV"
-    echo -e "${GREEN}✔ Hysteria2 认证密码已更新${PLAIN}"
+    regen_hy_configs
+    for i in 1 2 3 4; do rc-service hysteria2-${i} restart >/dev/null 2>&1; done
+    echo -e "${GREEN}✔ Hysteria2 认证密码已更新 (4 个实例同步)${PLAIN}"
     print_links
 }
 
 cmd_newobfs() {
     NEW_OBFS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
     sed -i "s|^HY_OBFS_PASS=.*|HY_OBFS_PASS=${NEW_OBFS}|" "$INFO_ENV"
-    sed -i "s|^    password: .*|    password: ${NEW_OBFS}|" "$HY_CONFIG"
-    rc-service hysteria2 restart >/dev/null 2>&1
     . "$INFO_ENV"
-    echo -e "${GREEN}✔ Hysteria2 混淆密码已更新${PLAIN}"
+    regen_hy_configs
+    for i in 1 2 3 4; do rc-service hysteria2-${i} restart >/dev/null 2>&1; done
+    echo -e "${GREEN}✔ Hysteria2 混淆密码已更新 (4 个实例同步)${PLAIN}"
     print_links
 }
 
 cmd_start() {
-    rc-service hysteria2 start
+    for i in 1 2 3 4; do rc-service hysteria2-${i} start; done
     [ -f /etc/init.d/anytls ] && rc-service anytls start
 }
 cmd_stop() {
-    rc-service hysteria2 stop 2>/dev/null
+    for i in 1 2 3 4; do rc-service hysteria2-${i} stop 2>/dev/null; done
     [ -f /etc/init.d/anytls ] && rc-service anytls stop 2>/dev/null
 }
 cmd_restart() {
-    rc-service hysteria2 restart
+    for i in 1 2 3 4; do rc-service hysteria2-${i} restart; done
     [ -f /etc/init.d/anytls ] && rc-service anytls restart
 }
 cmd_status() {
-    rc-service hysteria2 status
+    for i in 1 2 3 4; do rc-service hysteria2-${i} status; done
     [ -f /etc/init.d/anytls ] && rc-service anytls status
+}
+
+print_help() {
+    cat <<'HEOF'
+用法: hys <子命令> [参数]
+  set hy2 <起始端口>    4 个连续端口整体迁移 (N..N+3, 防火墙无需规则, 面板转发需同步)
+  set anytls <port>     单独改 AnyTLS (TCP) 端口
+  setip <IP|域名>       修正分享链接中的服务器地址 (NAT VPS 填面板入站 IP)
+  newpass               重新生成 Hysteria2 认证密码 (4 实例同步)
+  newobfs               重新生成 Hysteria2 混淆密码 (4 实例同步)
+  info                  显示当前配置与 4 条 hy2 链接 + 1 条 anytls 链接
+  start / stop / restart / status
+  help                  显示本帮助
+
+提示: 4 条 hy2 链接导入客户端后可做成自动故障转移分组, 等效端口跳跃
+HEOF
 }
 
 case "$1" in
@@ -679,88 +647,80 @@ HYSEOF
 chmod 755 /usr/local/bin/hys
 
 # ===== [7/7] 启动服务并输出结果 =====
-echo -e "${YELLOW}[7/7] 启动服务...${PLAIN}"
+echo -e "${YELLOW}[7/7] 启动服务 (4 个 hy2 实例)...${PLAIN}"
 
+# 清理旧进程/旧实例
+for OP in $(ls /etc/hysteria/config-*.yaml 2>/dev/null | sed 's/.*config-\([0-9]*\)\.yaml/\1/' | sort -u); do
+    case " $HY_PORTS " in *" $OP "*) ;; *) pkill -f "config-${OP}.yaml" 2>/dev/null || true ;; esac
+done
 pkill -f "^/usr/local/bin/hysteria server" 2>/dev/null || true
-if [ "$INSTALL_ATLS" = "1" ]; then
-    pkill -f "^/usr/local/bin/anytls-server -l" 2>/dev/null || true
-fi
-rc-service hysteria2 stop 2>/dev/null || true
+[ "$INSTALL_ATLS" = "1" ] && pkill -f "^/usr/local/bin/anytls-server -l" 2>/dev/null || true
+for i in 1 2 3 4; do rc-service hysteria2-${i} stop 2>/dev/null || true; done
 [ "$INSTALL_ATLS" = "1" ] && rc-service anytls stop 2>/dev/null || true
 sleep 1
 
-rc-update add hysteria2 default
-rc-service hysteria2 start
+IDX=1
+for HP in $HY_PORTS; do
+    rc-update add hysteria2-${IDX} default
+    rc-service hysteria2-${IDX} start || true
+    IDX=$((IDX + 1))
+done
 if [ "$INSTALL_ATLS" = "1" ]; then
     rc-update add anytls default
-    rc-service anytls start
+    rc-service anytls start || true
 fi
 sleep 2
-
-rc-service hysteria2 status || true
-[ "$INSTALL_ATLS" = "1" ] && rc-service anytls status || true
+hys status || true
 
 HOST_F=$(format_host "$SERVER_IP")
-HY_NAME="hy2-${REMARK}"
-ATLS_NAME="atls-${REMARK}"
-MPORT_PARAM=""
-HOP_SHOW="未启用 (仅固定端口 ${HY_PORT})"
-if [ -n "$HOP_RANGE" ]; then
-    MPORT_PARAM="mport=${HOP_RANGE}&"
-    HOP_SHOW="${HOP_RANGE} -> ${HY_PORT} (共 $((HOP_END-HOP_START+1)) 个端口)"
-fi
 
 echo -e "\n${GREEN}================================================================${PLAIN}"
-echo -e "${GREEN}🎉 双协议部署成功！(NAT VPS / 分离端口 / UDP 端口跳动)${PLAIN}"
+echo -e "${GREEN}🎉 部署成功！(4 连续 hy2 端口 + 4 条链接 + anytls = N+4)${PLAIN}"
 echo -e "${GREEN}================================================================${PLAIN}"
-echo -e " 📍 服务器地址  : ${CYAN}${SERVER_IP}${PLAIN}"
-echo -e " 🏷 节点链接名  : ${CYAN}${HY_NAME} / ${ATLS_NAME}${PLAIN}"
-echo -e " 🔢 Hysteria2 端口: ${CYAN}${HY_PORT}${PLAIN} (UDP)"
-echo -e " ⏱ 端口跳动范围: ${CYAN}${HOP_SHOW}${PLAIN}"
-echo -e " 🔢 AnyTLS 端口 : ${CYAN}${ATLS_PORT}${PLAIN} (TCP)"
-echo -e " 🌐 伪装 SNI    : ${CYAN}${OPTIMIZED_SNI}${PLAIN}"
-echo -e " 🔐 Hy2 指纹    : ${CYAN}${PIN_SHA256}${PLAIN}"
+echo -e " 📍 服务器地址 : ${CYAN}${SERVER_IP}${PLAIN}"
+echo -e " 🔢 Hy2 端口 x4: ${CYAN}${HY_PORT0} ${HY_PORT1} ${HY_PORT2} ${HY_PORT3}${PLAIN} (UDP)"
+echo -e " 🔢 AnyTLS 端口: ${CYAN}${ATLS_PORT}${PLAIN} (TCP)"
+echo -e " 🌐 伪装 SNI   : ${CYAN}${OPTIMIZED_SNI}${PLAIN}"
+echo -e " 🔐 Hy2 指纹   : ${CYAN}${PIN_SHA256}${PLAIN}"
 echo -e "----------------------------------------------------------------"
-echo -e " [1] Hysteria 2 (Gecko)"
+echo -e " [1] Hysteria 2 x4 (Gecko)"
 echo -e "     - 认证密码 : ${CYAN}${HY_PASS}${PLAIN}"
 echo -e "     - 混淆密码 : ${CYAN}${HY_OBFS_PASS}${PLAIN}"
-echo -e "----------------------------------------------------------------"
 if [ "$INSTALL_ATLS" = "1" ]; then
     echo -e " [2] AnyTLS"
     echo -e "     - 认证密码 : ${CYAN}${ATLS_PASS}${PLAIN}"
-    echo -e "----------------------------------------------------------------"
 fi
-echo -e "${YELLOW}[Hysteria 2 直连链接 (含端口跳动)]${PLAIN}"
-echo -e "${CYAN}hy2://${HY_PASS}@${HOST_F}:${HY_PORT}?${MPORT_PARAM}pinSHA256=${PIN_SHA256}&sni=${OPTIMIZED_SNI}&obfs=gecko&obfs-password=${HY_OBFS_PASS}#${HY_NAME}${PLAIN}"
+echo -e "----------------------------------------------------------------"
+echo -e "${YELLOW}[Hysteria 2 直连链接 x4]${PLAIN}"
+IDX=1
+for HP in $HY_PORTS; do
+    HNAME="hy2${IDX}-${REMARK}"
+    echo -e "${CYAN}hy2://${HY_PASS}@${HOST_F}:${HP}?pinSHA256=${PIN_SHA256}&sni=${OPTIMIZED_SNI}&obfs=gecko&obfs-password=${HY_OBFS_PASS}#${HNAME}${PLAIN}"
+    IDX=$((IDX + 1))
+done
 if [ "$INSTALL_ATLS" = "1" ]; then
     echo -e "\n${YELLOW}[AnyTLS 直连链接]${PLAIN}"
-    echo -e "${CYAN}anytls://${ATLS_PASS}@${HOST_F}:${ATLS_PORT}?sni=${OPTIMIZED_SNI}&insecure=1#${ATLS_NAME}${PLAIN}"
+    echo -e "${CYAN}anytls://${ATLS_PASS}@${HOST_F}:${ATLS_PORT}?sni=${OPTIMIZED_SNI}&insecure=1#atls-${REMARK}${PLAIN}"
 fi
 echo -e "${GREEN}================================================================${PLAIN}"
 
-# ===== 需要在服务商面板开放的端口清单 (重要!) =====
 echo -e "${RED}[⚠⚠⚠ 需要在服务商面板开放的端口清单]${PLAIN}"
-echo -e "  1. Hysteria2 主端口 : ${CYAN}${HY_PORT}/UDP${PLAIN} (服务端实际监听的端口)"
-echo -e "  2. 端口跳动范围     : ${CYAN}${HOP_START}-${HOP_END}/UDP${PLAIN} (共 $((HOP_END-HOP_START+1)) 个端口, 每个都要单独转发)"
-echo -e "     -> 逐个列出: ${HOP_START}, $((HOP_START+1)), $((HOP_START+2)), ${HOP_END} (全部为 UDP)"
-echo -e "  3. AnyTLS 端口      : ${CYAN}${ATLS_PORT}/TCP${PLAIN}"
+echo -e "  Hysteria2 (UDP) : ${CYAN}${HY_PORT0}, ${HY_PORT1}, ${HY_PORT2}, ${HY_PORT3}${PLAIN} (4 个端口, 每个 UDP 转发)"
+echo -e "  AnyTLS    (TCP) : ${CYAN}${ATLS_PORT}${PLAIN}"
 if [ "$INSTALL_ATLS" != "1" ]; then
-    echo -e "     (AnyTLS 未安装成功, 此 TCP 端口暂不需要)"
+    echo -e "  (AnyTLS 未安装成功, TCP 端口暂不需要)"
 fi
-echo -e "  ${YELLOW}合计最少需转发: ${HOP_RANGE}/UDP + ${ATLS_PORT}/TCP${PLAIN}"
-echo -e "  ${YELLOW}注: 跳动范围内任意一个 UDP 端口未转发, 客户端跳到该端口就会断连${PLAIN}"
 echo -e "${GREEN}================================================================${PLAIN}"
 
 echo -e "${YELLOW}[NAT VPS 检查清单]${PLAIN}"
 echo -e "  1. 确认链接中的地址是服务商面板的入站 IP (不符则: hys setip <面板IP>)"
-echo -e "  2. 确认转发规则已放行 ${HOP_RANGE}/UDP (端口跳动) 与 ${ATLS_PORT}/TCP"
-echo -e "  3. 若端口不在转发范围, 用 hys set 改到转发范围内 (跳动规则自动跟随)"
-echo -e "  4. hy2 连不上时优先确认服务商是否转发 UDP"
-echo -e "  5. LXC 容器无 NET_ADMIN 时 iptables 跳动规则会失败, 需宿主机/面板侧 DNAT"
+echo -e "  2. 确认面板已转发 ${HY_PORTS} (UDP) 与 ${ATLS_PORT} (TCP)"
+echo -e "  3. 不需要 iptables! 服务端 4 个实例直接监听 4 个端口"
+echo -e "  4. 端口不在转发范围时: hys set hy2 <新起始端口> 整体迁移"
+echo -e "  5. 客户端把 4 条 hy2 链接做成故障转移分组 = 等效端口跳跃"
 echo -e "${YELLOW}[后续管理命令]${PLAIN}"
-echo -e "  hys set hy2 <端口>   # 只改 Hysteria2 (UDP) 端口 (跳动规则自动跟随)"
-echo -e "  hys set anytls <端口> # 只改 AnyTLS (TCP) 端口"
-echo -e "  hys setip <IP>       # 修正分享链接中的服务器地址 (自动重算链接名)"
-echo -e "  hys info             # 查看当前配置与分享链接"
-echo -e "  hys restart / status # 重启 / 状态"
+echo -e "  hys set hy2 <起始端口>  # 4 连续端口整体迁移 (N..N+3)"
+echo -e "  hys set anytls <端口>   # 单独改 anytls 端口"
+echo -e "  hys setip <IP>          # 修正链接地址 (自动重算链接名)"
+echo -e "  hys info / status       # 配置与链接 / 状态"
 echo -e "${GREEN}================================================================${PLAIN}"
